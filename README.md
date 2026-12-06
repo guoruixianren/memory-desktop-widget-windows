@@ -178,3 +178,8 @@ Add python.exe to PATH
 5. 实现后逐项对照原始功能，并验证持久化、窗口交互和异常路径。
 
 这套流程用于避免只阅读 README 或源码片段后过早开始实现，减少功能遗漏和数据持久化差异。
+
+## 许可证
+
+本项目采用 MIT License，详见 [LICENSE](LICENSE)。
+
