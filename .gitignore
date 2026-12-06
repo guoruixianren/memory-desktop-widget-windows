@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Logs / runtime output
+run.err.txt
+run.out.txt
+*.log
+
+# Atomic-write temp files and config backups
+*.tmp
+config.json.bak
+config.json.invalid-*
+
+# Runtime data (personal notes, rewritten by the widget)
+memory_widget_goals.txt
+memory_widget_hourly.txt
+memory_widget_minute_event.txt
+memory_widget_hourly_event.txt

@@ -1,0 +1,2 @@
+# No third-party packages are required.  The implementation uses Python's
+# standard-library tkinter and ctypes modules.

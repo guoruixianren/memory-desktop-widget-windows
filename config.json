@@ -1,0 +1,51 @@
+{
+  "memory_thresholds": {
+    "warning": 86,
+    "critical": 94,
+    "cleanup": 100
+  },
+  "update_interval_ms": 1000,
+  "notepad": {
+    "interval_minutes": 20,
+    "auto_hide_seconds": 15,
+    "row_count": 9,
+    "max_rows": 30,
+    "reminder": false,
+    "window_size": {
+      "width": 441,
+      "height": 258
+    }
+  },
+  "hourly_notepad": {
+    "interval_hours": 1,
+    "auto_hide_seconds": 15,
+    "pinned": false,
+    "window_size": {
+      "width": 517,
+      "height": 328
+    }
+  },
+  "cleanup": {
+    "enabled": true,
+    "dry_run": false,
+    "confirm": true,
+    "confirm_timeout_seconds": 20,
+    "graceful": true,
+    "processes": [
+      "java",
+      "chrome",
+      "msedge",
+      "idea",
+      "cursor",
+      "navicat",
+      "icenter"
+    ],
+    "cooldown_seconds": 300
+  },
+  "window": {
+    "initial_position": {
+      "left_margin": 10,
+      "vertical_ratio": 0.6667
+    }
+  }
+}
