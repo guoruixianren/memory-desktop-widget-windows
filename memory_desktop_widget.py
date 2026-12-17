@@ -23,6 +23,11 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import messagebox
 
+try:
+    import winreg
+except ImportError:  # pragma: no cover - Windows only feature
+    winreg = None
+
 ROOT = Path(__file__).resolve().parent
 CFG = ROOT / "config.json"
 GOALS = ROOT / "memory_widget_goals.txt"
@@ -40,6 +45,8 @@ LOG_LOCK = threading.Lock()
 _MUTEX_HANDLE = None
 _LAST_ERROR_DIALOG = 0.0
 FONT_FAMILY = "Microsoft YaHei UI"
+AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "MemoryDesktopWidget"
 
 DEFAULT = {
     "memory_thresholds": {"warning": 86, "critical": 94, "cleanup": 100},
@@ -297,6 +304,74 @@ def cleanup_processes(cleanup: dict) -> list[str]:
         if isinstance(item, str) and item.strip():
             result.append(item.strip())
     return result
+
+
+def autostart_command() -> str:
+    """Return the quoted command stored in the per-user Windows Run key."""
+    if getattr(sys, "frozen", False):
+        executable = Path(sys.executable).resolve()
+        return f'"{executable}"'
+    executable = Path(sys.executable).resolve()
+    if executable.name.lower() == "python.exe":
+        pythonw = executable.with_name("pythonw.exe")
+        if pythonw.exists():
+            executable = pythonw
+    return f'"{executable}" "{Path(__file__).resolve()}"'
+
+
+def autostart_enabled(
+    run_key: str = AUTOSTART_RUN_KEY,
+    value_name: str = AUTOSTART_VALUE_NAME,
+) -> bool:
+    """Whether this widget's per-user startup entry exists."""
+    if winreg is None:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_READ) as key:
+            value, _value_type = winreg.QueryValueEx(key, value_name)
+            return bool(str(value).strip())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        log_exception(f"autostart read failed: {value_name}")
+        return False
+
+
+def set_autostart(
+    enabled: bool,
+    run_key: str = AUTOSTART_RUN_KEY,
+    value_name: str = AUTOSTART_VALUE_NAME,
+    command: str | None = None,
+) -> tuple[bool, str]:
+    """Enable or disable the per-user startup entry.
+
+    Only HKEY_CURRENT_USER is touched, so no administrator rights are needed.
+    Returns ``(ok, error_message)`` instead of raising for UI feedback.
+    """
+    if winreg is None:
+        return False, "开机自启动仅支持 Windows。"
+    if enabled:
+        try:
+            command = command or autostart_command()
+            with winreg.CreateKeyEx(
+                winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, command)
+        except OSError as exc:
+            log_exception(f"autostart write failed: {value_name}")
+            return False, str(exc)
+        return True, ""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.DeleteValue(key, value_name)
+    except FileNotFoundError:
+        return True, ""
+    except OSError as exc:
+        log_exception(f"autostart delete failed: {value_name}")
+        return False, str(exc)
+    return True, ""
 
 
 def configure_fonts(root: tk.Tk) -> None:
@@ -638,11 +713,29 @@ class Hourly(Win):
         )
         self.app = app
         self.save_job = None
+        self.search_matches: list[tuple[str, str]] = []
+        self.search_index = -1
+        self._search_open = False
 
         header = tk.Frame(self, bg="#efefef")
         header.pack(fill="x")
         self.lab = tk.Label(header, font=(FONT_FAMILY, 13, "bold"), bg="#efefef")
         self.lab.pack(side="left", padx=(6, 0))
+        self.autostart = tk.BooleanVar(value=autostart_enabled())
+        tk.Checkbutton(
+            header,
+            text="开机自启",
+            variable=self.autostart,
+            bg="#efefef",
+            command=self.toggle_autostart,
+        ).pack(side="left", padx=(10, 0))
+        tk.Label(
+            header,
+            text="登录 Windows 后自动启动",
+            font=(FONT_FAMILY, 9),
+            bg="#efefef",
+            fg="#666666",
+        ).pack(side="left", padx=(2, 0))
         self.pin = tk.BooleanVar(value=bool(c.get("pinned", False)))
         tk.Checkbutton(
             header,
@@ -653,12 +746,66 @@ class Hourly(Win):
         ).pack(side="right", padx=(0, 6))
         tk.Button(header, text="=", width=2, command=lambda: app.log(True)).pack(side="right", padx=(0, 2))
 
+        self.search_frame = tk.Frame(self, bg="#f4f4f4")
+        self.search_var = tk.StringVar(self)
+        self.search_entry = tk.Entry(
+            self.search_frame,
+            textvariable=self.search_var,
+            font=(FONT_FAMILY, 10),
+            relief="solid",
+            bd=1,
+        )
+        self.search_entry.pack(side="left", fill="x", expand=True, padx=(6, 4), pady=4)
+        self.search_status = tk.Label(
+            self.search_frame,
+            text="",
+            width=6,
+            font=(FONT_FAMILY, 10),
+            bg="#f4f4f4",
+            fg="#555555",
+        )
+        self.search_status.pack(side="left")
+        tk.Button(
+            self.search_frame,
+            text="上一个",
+            font=(FONT_FAMILY, 9),
+            command=self.find_previous,
+        ).pack(side="left", padx=1)
+        tk.Button(
+            self.search_frame,
+            text="下一个",
+            font=(FONT_FAMILY, 9),
+            command=self.find_next,
+        ).pack(side="left", padx=1)
+        tk.Button(
+            self.search_frame,
+            text="×",
+            width=2,
+            font=(FONT_FAMILY, 10),
+            command=self.close_search,
+        ).pack(side="left", padx=(1, 4))
+        self.search_var.trace_add("write", self._on_search_query)
+
+        footer = tk.Frame(self)
+        footer.pack(side="bottom", fill="x", padx=5, pady=4)
+        self.footer = footer
+        tk.Button(footer, text="✓", width=3, command=self.save).pack(side="right")
+        tk.Button(footer, text="搜索", command=self.open_search).pack(side="left")
+
         self.t = tk.Text(self, wrap="word", font=(FONT_FAMILY, 12))
         self.t.pack(fill="both", expand=True, padx=5)
         self.t.bind("<KeyRelease>", lambda event: self.changed())
-        footer = tk.Frame(self)
-        footer.pack(fill="x", padx=5, pady=4)
-        tk.Button(footer, text="✓", width=3, command=self.save).pack(side="right")
+        self.t.tag_config("search_match", background="#fff1a8")
+        self.t.tag_config("search_current", background="#ffc66d", foreground="#1f1f1f")
+        self.t.tag_raise("search_current")
+
+        self.bind("<Control-f>", self._open_search_event)
+        self.bind("<F3>", self._find_next_event)
+        self.bind("<Shift-F3>", self._find_previous_event)
+        self.bind("<Escape>", self._close_search_event)
+        self.search_entry.bind("<Return>", self._find_next_event)
+        self.search_entry.bind("<Shift-Return>", self._find_previous_event)
+        self.search_entry.bind("<Escape>", self._close_search_event)
 
     def cancel_save(self) -> None:
         if self.save_job:
@@ -672,13 +819,23 @@ class Hourly(Win):
         self.cancel_save()
         self.t.delete("1.0", "end")
         self.t.insert("1.0", rd(HOURLY))
+        if self._search_open:
+            self.refresh_search()
+        else:
+            self.search_matches = []
+            self.search_index = -1
         self.schedule_hide_if_needed()
         self.render_countdown()
 
     def changed(self) -> None:
-        self.cancel_hide()
+        # Editing counts as activity: restart the idle auto-hide timer unless
+        # pinned or searching.  This also handles the Esc key release when
+        # closing the search bar returns focus to the note.
+        self.schedule_hide_if_needed()
         self.cancel_save()
         self.save_job = self.after(400, self.persist_text)
+        if self._search_open:
+            self.refresh_search()
 
     def persist_text(self) -> bool:
         self.cancel_save()
@@ -703,9 +860,123 @@ class Hourly(Win):
         self.app.persist()
         self.schedule_hide_if_needed()
 
+    def toggle_autostart(self) -> None:
+        enabled = bool(self.autostart.get())
+        ok, error = set_autostart(enabled)
+        if not ok:
+            self.autostart.set(not enabled)
+            log(f"autostart {'enable' if enabled else 'disable'} failed: {error}", ERR)
+            show_error("开机自启动设置失败", error or "无法修改开机启动项，详见 run.err.txt")
+            return
+        self.autostart.set(autostart_enabled())
+        log(f"autostart {'enabled' if enabled else 'disabled'}")
+
+    def _open_search_event(self, event=None):
+        self.open_search()
+        return "break"
+
+    def _find_next_event(self, event=None):
+        self.find_next()
+        return "break"
+
+    def _find_previous_event(self, event=None):
+        self.find_previous()
+        return "break"
+
+    def _close_search_event(self, event=None):
+        if self._search_open:
+            self.close_search()
+            return "break"
+        return None
+
+    def open_search(self) -> None:
+        if not self._search_open:
+            self._search_open = True
+            self.cancel_hide()
+            self.search_frame.pack(fill="x", before=self.t)
+        self.search_entry.focus_set()
+        self.search_entry.selection_range(0, "end")
+        self.refresh_search()
+
+    def close_search(self) -> None:
+        if not self._search_open:
+            return
+        self._search_open = False
+        self.search_frame.pack_forget()
+        self.clear_search_highlights()
+        self.search_matches = []
+        self.search_index = -1
+        self.search_status.config(text="", fg="#555555")
+        self.t.focus_set()
+        if self.winfo_viewable():
+            self.schedule_hide_if_needed()
+
+    def clear_search_highlights(self) -> None:
+        self.t.tag_remove("search_match", "1.0", "end")
+        self.t.tag_remove("search_current", "1.0", "end")
+
+    def _on_search_query(self, *_args) -> None:
+        self.search_index = 0
+        self.refresh_search()
+
+    def refresh_search(self) -> None:
+        self.clear_search_highlights()
+        self.search_matches = []
+        query = self.search_var.get()
+        if not self._search_open or not query:
+            self.search_index = -1
+            self.search_status.config(text="", fg="#555555")
+            return
+        start = "1.0"
+        count = tk.IntVar(self)
+        while True:
+            pos = self.t.search(query, start, stopindex="end-1c", nocase=True, count=count)
+            if not pos:
+                break
+            length = count.get()
+            if length <= 0:
+                break
+            end = f"{pos}+{length}c"
+            self.t.tag_add("search_match", pos, end)
+            self.search_matches.append((pos, end))
+            start = end
+        total = len(self.search_matches)
+        if total == 0:
+            self.search_index = -1
+            self.search_status.config(text="无匹配", fg="#b00020")
+            return
+        if not 0 <= self.search_index < total:
+            self.search_index = 0
+        self._show_current_match()
+
+    def _show_current_match(self) -> None:
+        self.t.tag_remove("search_current", "1.0", "end")
+        if not self.search_matches or not 0 <= self.search_index < len(self.search_matches):
+            return
+        start, end = self.search_matches[self.search_index]
+        self.t.tag_add("search_current", start, end)
+        self.t.tag_raise("search_current")
+        self.t.see(start)
+        self.search_status.config(
+            text=f"{self.search_index + 1}/{len(self.search_matches)}",
+            fg="#555555",
+        )
+
+    def find_next(self) -> None:
+        if not self.search_matches:
+            return
+        self.search_index = (self.search_index + 1) % len(self.search_matches)
+        self._show_current_match()
+
+    def find_previous(self) -> None:
+        if not self.search_matches:
+            return
+        self.search_index = (self.search_index - 1) % len(self.search_matches)
+        self._show_current_match()
+
     def schedule_hide_if_needed(self) -> None:
         seconds = as_int(self.app.c["hourly_notepad"].get("auto_hide_seconds"), 15, 0)
-        if self.pin.get():
+        if self.pin.get() or self._search_open:
             self.cancel_hide()
         else:
             self.schedule_hide(seconds)
