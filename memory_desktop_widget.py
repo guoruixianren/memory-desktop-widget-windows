@@ -666,7 +666,7 @@ class TrayIcon:
                 if code == WM_LBUTTONUP:
                     self.events.put("toggle")
                 elif code == WM_LBUTTONDBLCLK:
-                    self.events.put("goals")
+                    self.events.put("reset")
                 elif code == WM_RBUTTONUP:
                     self.events.put("menu")
                 return 0
@@ -1563,6 +1563,8 @@ class App:
         self.tray_autostart: tk.BooleanVar | None = None
         self.tray_menu: tk.Menu | None = None
         self._tray_tip = ""
+        self._toggle_job = None
+        self._suppress_toggle_until = 0.0
         self.setup_tray()
         self.place()
         self.badge.show()
@@ -1622,6 +1624,7 @@ class App:
     def build_tray_menu(self) -> tk.Menu:
         menu = tk.Menu(self.r, tearoff=0, font=(FONT_FAMILY, 10))
         menu.add_command(label="显示 / 隐藏浮窗", command=self.badge_toggle)
+        menu.add_command(label="重置浮窗位置", command=self.reset_badge_position)
         menu.add_separator()
         menu.add_command(label="近期目标列表", command=self.goals_toggle)
         menu.add_command(label="小时迭代", command=self.hour_toggle)
@@ -1650,12 +1653,47 @@ class App:
             except queue.Empty:
                 break
             if event == "toggle":
-                self.badge_toggle()
-            elif event == "goals":
-                self.goals_toggle()
+                self.schedule_badge_toggle()
+            elif event == "reset":
+                self.reset_badge_position()
             elif event == "menu":
                 self.show_tray_menu()
         self.r.after(150, self.poll_tray)
+
+    def schedule_badge_toggle(self) -> None:
+        """Defer a single-click toggle so a following double-click can win."""
+        if time.monotonic() < self._suppress_toggle_until:
+            return
+        if self._toggle_job is not None:
+            return
+        self._toggle_job = self.r.after(280, self._run_badge_toggle)
+
+    def _run_badge_toggle(self) -> None:
+        self._toggle_job = None
+        if time.monotonic() < self._suppress_toggle_until:
+            return
+        self.badge_toggle()
+
+    def cancel_pending_toggle(self) -> None:
+        if self._toggle_job is not None:
+            try:
+                self.r.after_cancel(self._toggle_job)
+            except tk.TclError:
+                pass
+            self._toggle_job = None
+
+    def reset_badge_position(self) -> None:
+        """Show the badge again at its configured default position."""
+        self.cancel_pending_toggle()
+        # A double-click sends UP, DBLCLK, UP: ignore the trailing UP toggle.
+        self._suppress_toggle_until = time.monotonic() + 0.6
+        self.badge.show()
+        self.place()
+        try:
+            self.badge.lift()
+        except tk.TclError:
+            pass
+        log("tray: 浮窗位置已重置")
 
     def show_tray_menu(self) -> None:
         menu = self.tray_menu
