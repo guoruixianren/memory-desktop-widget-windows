@@ -1656,6 +1656,7 @@ class App:
                 self.schedule_badge_toggle()
             elif event == "reset":
                 self.reset_badge_position()
+                self.open_goals()
             elif event == "menu":
                 self.show_tray_menu()
         self.r.after(150, self.poll_tray)
@@ -1694,6 +1695,19 @@ class App:
         except tk.TclError:
             pass
         log("tray: 浮窗位置已重置")
+
+    def open_goals(self) -> None:
+        """Bring the goals list up next to the badge without reloading it."""
+        if self.goals.winfo_viewable():
+            try:
+                self.goals.lift()
+            except tk.TclError:
+                pass
+            return
+        if self.hourly.winfo_viewable():
+            self.hourly.hide()
+        self.place_editors()
+        self.goals.show()
 
     def show_tray_menu(self) -> None:
         menu = self.tray_menu
