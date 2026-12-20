@@ -43,9 +43,13 @@
     "cooldown_seconds": 300
   },
   "window": {
+    "avoid_taskbar": true,
     "initial_position": {
       "left_margin": 10,
       "vertical_ratio": 0.6667
     }
+  },
+  "tray": {
+    "enabled": true
   }
 }

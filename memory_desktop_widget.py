@@ -9,8 +9,10 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import queue
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -47,6 +49,30 @@ _LAST_ERROR_DIALOG = 0.0
 FONT_FAMILY = "Microsoft YaHei UI"
 AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "MemoryDesktopWidget"
+ICON_PATH = ROOT / "memory_widget.ico"
+
+WM_CLOSE = 0x0010
+WM_DESTROY = 0x0002
+WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONUP = 0x0205
+WM_APP = 0x8000
+TRAY_CALLBACK_MESSAGE = WM_APP + 1
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
+IMAGE_ICON = 1
+LR_LOADFROMFILE, LR_DEFAULTSIZE = 0x10, 0x40
+
+_user32 = None
+_shell32 = None
+_kernel32 = None
+if os.name == "nt":
+    try:
+        _user32 = ctypes.WinDLL("user32", use_last_error=True)
+        _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except OSError:  # pragma: no cover - non Windows shells
+        _user32 = _shell32 = _kernel32 = None
 
 DEFAULT = {
     "memory_thresholds": {"warning": 86, "critical": 94, "cleanup": 100},
@@ -74,7 +100,11 @@ DEFAULT = {
         "processes": ["java", "chrome", "msedge", "idea", "cursor", "navicat", "icenter"],
         "cooldown_seconds": 300,
     },
-    "window": {"initial_position": {"left_margin": 10, "vertical_ratio": 0.6667}},
+    "tray": {"enabled": True},
+    "window": {
+        "avoid_taskbar": True,
+        "initial_position": {"left_margin": 10, "vertical_ratio": 0.6667},
+    },
 }
 
 
@@ -372,6 +402,357 @@ def set_autostart(
         log_exception(f"autostart delete failed: {value_name}")
         return False, str(exc)
     return True, ""
+
+
+def _icon_rgba(size: int) -> list[list[tuple[int, int, int, int]]]:
+    """Draw a simple ``memory bars`` badge used for the tray/shortcut icon."""
+    bg = (30, 31, 34, 255)
+    border = (110, 110, 118, 255)
+    bar = (74, 222, 128, 255)
+    pixels = [[(0, 0, 0, 0) for _ in range(size)] for _ in range(size)]
+    radius = max(2, size // 6)
+
+    def inside(x: int, y: int, inset: int = 0) -> bool:
+        r = radius - inset
+        lo, hi = inset, size - 1 - inset
+        if x < lo or y < lo or x > hi or y > hi:
+            return False
+        if r <= 0:
+            return True
+        for cx, cy, dx, dy in (
+            (lo + r, lo + r, -1, -1),
+            (hi - r, lo + r, 1, -1),
+            (lo + r, hi - r, -1, 1),
+            (hi - r, hi - r, 1, 1),
+        ):
+            if (x - cx) * dx > 0 and (y - cy) * dy > 0:
+                return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+        return True
+
+    for y in range(size):
+        for x in range(size):
+            if inside(x, y):
+                edge = not all(
+                    inside(x + dx, y + dy)
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                )
+                pixels[y][x] = border if edge else bg
+
+    width = max(2, round(size * 0.16))
+    gap = max(1, round(size * 0.08))
+    total = 3 * width + 2 * gap
+    start_x = (size - total) // 2
+    margin = max(2, size // 6)
+    base = size - margin
+    for index, fraction in enumerate((0.38, 0.62, 0.9)):
+        bar_height = max(2, round((size - 2 * margin) * fraction))
+        x0 = start_x + index * (width + gap)
+        for y in range(base - bar_height, base):
+            for x in range(x0, x0 + width):
+                if 0 <= x < size and 0 <= y < size and pixels[y][x][3] == 255:
+                    pixels[y][x] = bar
+    return pixels
+
+
+def build_icon_bytes(sizes: tuple[int, ...] = (16, 32, 48)) -> bytes:
+    """Build a multi-size 32-bit .ico file without third-party libraries."""
+    images: list[tuple[int, bytes]] = []
+    for size in sizes:
+        pixels = _icon_rgba(size)
+        header = struct.pack(
+            "<IiiHHIIiiII",
+            40,
+            size,
+            size * 2,
+            1,
+            32,
+            0,
+            size * size * 4,
+            0,
+            0,
+            0,
+            0,
+        )
+        xor = bytearray()
+        for y in range(size - 1, -1, -1):
+            for x in range(size):
+                r, g, b, a = pixels[y][x]
+                xor += bytes((b, g, r, a))
+        mask_row = ((size + 31) // 32) * 4
+        mask = bytes(mask_row * size)
+        images.append((size, header + bytes(xor) + mask))
+
+    out = bytearray(struct.pack("<HHH", 0, 1, len(images)))
+    offset = 6 + 16 * len(images)
+    for size, data in images:
+        out += struct.pack(
+            "<BBBBHHII",
+            size if size < 256 else 0,
+            size if size < 256 else 0,
+            0,
+            0,
+            1,
+            32,
+            len(data),
+            offset,
+        )
+        offset += len(data)
+    for _size, data in images:
+        out += data
+    return bytes(out)
+
+
+def ensure_icon(path: Path = ICON_PATH) -> bool:
+    """Create the bundled .ico on first run; keep a committed one untouched."""
+    if path.exists():
+        return True
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(build_icon_bytes())
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        log_exception("icon generation failed")
+        return False
+
+
+if os.name == "nt" and _user32 is not None:
+    from ctypes import wintypes as _wt
+
+    _WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, _wt.HWND, _wt.UINT, _wt.WPARAM, _wt.LPARAM)
+
+    class _WNDCLASSW(ctypes.Structure):
+        _fields_ = [
+            ("style", _wt.UINT),
+            ("lpfnWndProc", _WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", _wt.HINSTANCE),
+            ("hIcon", _wt.HICON),
+            ("hCursor", _wt.HANDLE),
+            ("hbrBackground", _wt.HBRUSH),
+            ("lpszMenuName", _wt.LPCWSTR),
+            ("lpszClassName", _wt.LPCWSTR),
+        ]
+
+    class _NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", _wt.DWORD),
+            ("hWnd", _wt.HWND),
+            ("uID", _wt.UINT),
+            ("uFlags", _wt.UINT),
+            ("uCallbackMessage", _wt.UINT),
+            ("hIcon", _wt.HICON),
+            ("szTip", _wt.WCHAR * 128),
+            ("dwState", _wt.DWORD),
+            ("dwStateMask", _wt.DWORD),
+            ("szInfo", _wt.WCHAR * 256),
+            ("uVersion", _wt.UINT),
+            ("szInfoTitle", _wt.WCHAR * 64),
+            ("dwInfoFlags", _wt.DWORD),
+            ("guidItem", ctypes.c_byte * 16),
+            ("hBalloonIcon", _wt.HICON),
+        ]
+
+    _user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    _user32.DefWindowProcW.argtypes = [_wt.HWND, _wt.UINT, _wt.WPARAM, _wt.LPARAM]
+    _user32.CreateWindowExW.restype = _wt.HWND
+    _user32.CreateWindowExW.argtypes = [
+        _wt.DWORD,
+        _wt.LPCWSTR,
+        _wt.LPCWSTR,
+        _wt.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        _wt.HWND,
+        _wt.HMENU,
+        _wt.HINSTANCE,
+        _wt.LPVOID,
+    ]
+    _user32.LoadImageW.restype = _wt.HANDLE
+    _user32.LoadImageW.argtypes = [
+        _wt.HINSTANCE,
+        _wt.LPCWSTR,
+        _wt.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        _wt.UINT,
+    ]
+    _user32.LoadIconW.restype = _wt.HICON
+    _user32.LoadIconW.argtypes = [_wt.HINSTANCE, _wt.LPCWSTR]
+    _user32.GetMessageW.restype = ctypes.c_int
+    _user32.GetMessageW.argtypes = [ctypes.POINTER(_wt.MSG), _wt.HWND, _wt.UINT, _wt.UINT]
+    _user32.RegisterWindowMessageW.restype = _wt.UINT
+    _user32.RegisterWindowMessageW.argtypes = [_wt.LPCWSTR]
+    _user32.PostMessageW.argtypes = [_wt.HWND, _wt.UINT, _wt.WPARAM, _wt.LPARAM]
+    _user32.DestroyIcon.argtypes = [_wt.HICON]
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(_wt.POINT)]
+    _user32.SystemParametersInfoW.restype = _wt.BOOL
+    _user32.SystemParametersInfoW.argtypes = [_wt.UINT, _wt.UINT, ctypes.c_void_p, _wt.UINT]
+    _kernel32.GetModuleHandleW.restype = _wt.HINSTANCE
+    _kernel32.GetModuleHandleW.argtypes = [_wt.LPCWSTR]
+    _shell32.Shell_NotifyIconW.restype = _wt.BOOL
+    _shell32.Shell_NotifyIconW.argtypes = [_wt.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+
+
+class TrayIcon:
+    """A zero-dependency Windows notification-area icon driven by a worker thread."""
+
+    def __init__(self, icon_path: Path = ICON_PATH, tip: str = "内存浮窗"):
+        self.icon_path = Path(icon_path)
+        self.events: queue.Queue[str] = queue.Queue()
+        self._tip = tip
+        self._hwnd = None
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._lock = threading.Lock()
+        self._hicon = None
+        self._nid = None
+        self._wndproc = None
+        self._running = False
+        self._class_name = f"MemoryWidgetTray{os.getpid()}"
+        self._taskbar_created = 0
+
+    def start(self, timeout: float = 6.0) -> bool:
+        if os.name != "nt" or _user32 is None:
+            return False
+        self._thread = threading.Thread(
+            target=self._run, name="memory-widget-tray", daemon=True
+        )
+        self._thread.start()
+        self._ready.wait(timeout)
+        return self._running
+
+    def _run(self) -> None:
+        try:
+            instance = _kernel32.GetModuleHandleW(None)
+            self._wndproc = _WNDPROC(self._proc)
+            wc = _WNDCLASSW()
+            wc.lpfnWndProc = self._wndproc
+            wc.hInstance = instance
+            wc.lpszClassName = self._class_name
+            if not _user32.RegisterClassW(ctypes.byref(wc)):
+                log(f"tray: RegisterClassW failed: {ctypes.get_last_error()}", ERR)
+                return
+            self._hwnd = _user32.CreateWindowExW(
+                0, self._class_name, "MemoryWidgetTray", 0x80000000,
+                0, 0, 0, 0, None, None, instance, None,
+            )
+            if not self._hwnd:
+                log(f"tray: CreateWindowExW failed: {ctypes.get_last_error()}", ERR)
+                return
+            self._taskbar_created = _user32.RegisterWindowMessageW("TaskbarCreated")
+            if not self._add_icon():
+                log("tray: Shell_NotifyIconW(NIM_ADD) failed", ERR)
+                return
+            self._running = True
+            self._ready.set()
+            msg = _wt.MSG()
+            while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                _user32.TranslateMessage(ctypes.byref(msg))
+                _user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            log_exception("tray thread failed")
+        finally:
+            self._running = False
+            self._ready.set()
+
+    def _proc(self, hwnd, message, wparam, lparam):
+        try:
+            if message == TRAY_CALLBACK_MESSAGE:
+                code = int(lparam) & 0xFFFF
+                if code == WM_LBUTTONUP:
+                    self.events.put("toggle")
+                elif code == WM_LBUTTONDBLCLK:
+                    self.events.put("goals")
+                elif code == WM_RBUTTONUP:
+                    self.events.put("menu")
+                return 0
+            if self._taskbar_created and message == self._taskbar_created:
+                self._add_icon()
+                return 0
+            if message == WM_CLOSE:
+                self._delete_icon()
+                _user32.DestroyWindow(hwnd)
+                return 0
+            if message == WM_DESTROY:
+                _user32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            log_exception("tray window procedure failed")
+        return _user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    def _add_icon(self) -> bool:
+        hicon = None
+        if self.icon_path.exists():
+            hicon = _user32.LoadImageW(
+                None, str(self.icon_path), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE
+            )
+        if not hicon:
+            hicon = _user32.LoadIconW(None, _wt.LPCWSTR(32512))  # IDI_APPLICATION
+        self._hicon = hicon
+        nid = _NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        nid.hWnd = self._hwnd
+        nid.uID = 1
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = TRAY_CALLBACK_MESSAGE
+        nid.hIcon = hicon
+        nid.szTip = self._tip[:127]
+        with self._lock:
+            ok = bool(_shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+            if ok:
+                self._nid = nid
+        return ok
+
+    def _delete_icon(self) -> None:
+        with self._lock:
+            nid = self._nid
+            self._nid = None
+        if nid is not None:
+            _shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+        if self._hicon:
+            _user32.DestroyIcon(self._hicon)
+            self._hicon = None
+
+    def set_tip(self, text: str) -> None:
+        text = (text or "")[:127]
+        with self._lock:
+            if self._nid is None or self._hwnd is None:
+                self._tip = text
+                return
+            if text == self._tip:
+                return
+            self._tip = text
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = self._hwnd
+            nid.uID = 1
+            nid.uFlags = NIF_TIP
+            nid.szTip = text
+            _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+
+    def stop(self) -> None:
+        hwnd = self._hwnd
+        self._running = False
+        if hwnd:
+            _user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+
+
+def work_area() -> tuple[int, int, int, int] | None:
+    """Desktop work area (screen minus taskbar) in the same units as Tk."""
+    if os.name != "nt" or _user32 is None:
+        return None
+    try:
+        rect = _wt.RECT()
+        SPI_GETWORKAREA = 0x0030
+        if _user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+            return rect.left, rect.top, rect.right, rect.bottom
+    except Exception:
+        log_exception("work area query failed")
+    return None
 
 
 def configure_fonts(root: tk.Tk) -> None:
@@ -870,6 +1251,9 @@ class Hourly(Win):
             return
         self.autostart.set(autostart_enabled())
         log(f"autostart {'enabled' if enabled else 'disabled'}")
+        tray_var = getattr(self.app, "tray_autostart", None)
+        if tray_var is not None:
+            tray_var.set(self.autostart.get())
 
     def _open_search_event(self, event=None):
         self.open_search()
@@ -1175,6 +1559,11 @@ class App:
         self.hourly = Hourly(root, self)
         self.logs: dict[bool, Log] = {}
         self.menu = self.build_menu()
+        self.tray: TrayIcon | None = None
+        self.tray_autostart: tk.BooleanVar | None = None
+        self.tray_menu: tk.Menu | None = None
+        self._tray_tip = ""
+        self.setup_tray()
         self.place()
         self.badge.show()
         self.goals.after(1000, self.goals.tick)
@@ -1212,6 +1601,98 @@ class App:
             except tk.TclError:
                 pass
 
+    def setup_tray(self) -> None:
+        tray_cfg = self.c.get("tray", {})
+        if isinstance(tray_cfg, dict) and not tray_cfg.get("enabled", True):
+            return
+        ensure_icon()
+        try:
+            tray = TrayIcon(ICON_PATH, "内存浮窗")
+            if not tray.start():
+                log("tray: 未能创建托盘图标", ERR)
+                return
+            self.tray = tray
+            self.tray_menu = self.build_tray_menu()
+            self.r.after(150, self.poll_tray)
+            log("tray: 托盘图标已创建")
+        except Exception:
+            log_exception("tray setup failed")
+            self.tray = None
+
+    def build_tray_menu(self) -> tk.Menu:
+        menu = tk.Menu(self.r, tearoff=0, font=(FONT_FAMILY, 10))
+        menu.add_command(label="显示 / 隐藏浮窗", command=self.badge_toggle)
+        menu.add_separator()
+        menu.add_command(label="近期目标列表", command=self.goals_toggle)
+        menu.add_command(label="小时迭代", command=self.hour_toggle)
+        log_menu = tk.Menu(menu, tearoff=0, font=(FONT_FAMILY, 10))
+        log_menu.add_command(label="近期目标完成记录", command=lambda: self.log(False))
+        log_menu.add_command(label="小时迭代记录", command=lambda: self.log(True))
+        menu.add_cascade(label="最近 7 天记录", menu=log_menu)
+        menu.add_separator()
+        self.tray_autostart = tk.BooleanVar(value=autostart_enabled())
+        menu.add_checkbutton(
+            label="开机自启",
+            variable=self.tray_autostart,
+            command=self.toggle_autostart_from_tray,
+        )
+        menu.add_separator()
+        menu.add_command(label="退出", command=self.quit)
+        return menu
+
+    def poll_tray(self) -> None:
+        tray = self.tray
+        if tray is None:
+            return
+        while True:
+            try:
+                event = tray.events.get_nowait()
+            except queue.Empty:
+                break
+            if event == "toggle":
+                self.badge_toggle()
+            elif event == "goals":
+                self.goals_toggle()
+            elif event == "menu":
+                self.show_tray_menu()
+        self.r.after(150, self.poll_tray)
+
+    def show_tray_menu(self) -> None:
+        menu = self.tray_menu
+        if menu is None:
+            return
+        if self.tray_autostart is not None:
+            self.tray_autostart.set(autostart_enabled())
+        x, y = self.r.winfo_pointerx(), self.r.winfo_pointery()
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+
+    def badge_toggle(self) -> None:
+        if self.badge.winfo_viewable():
+            self.badge.hide()
+        else:
+            self.badge.show()
+
+    def toggle_autostart_from_tray(self) -> None:
+        if self.tray_autostart is None:
+            return
+        enabled = bool(self.tray_autostart.get())
+        ok, error = set_autostart(enabled)
+        actual = autostart_enabled()
+        self.tray_autostart.set(actual)
+        if hasattr(self, "hourly"):
+            self.hourly.autostart.set(actual)
+        if not ok:
+            log(f"tray autostart failed: {error}", ERR)
+            show_error("开机自启动设置失败", error or "无法修改开机启动项，详见 run.err.txt")
+            return
+        log(f"autostart {'enabled' if actual else 'disabled'} (tray)")
+
     def persist(self) -> None:
         text = json.dumps(self.c, ensure_ascii=False, indent=2) + "\n"
         if not wr(CFG, text):
@@ -1246,7 +1727,10 @@ class App:
 
     def place(self) -> None:
         height = self.r.winfo_screenheight()
-        position = self.c.get("window", {}).get("initial_position", {})
+        window_cfg = self.c.get("window", {})
+        if not isinstance(window_cfg, dict):
+            window_cfg = {}
+        position = window_cfg.get("initial_position", {})
         if not isinstance(position, dict):
             position = {}
         x = as_int(position.get("left_margin"), 10, 0)
@@ -1257,6 +1741,17 @@ class App:
         if not 0.0 < ratio < 1.0:
             ratio = 0.6667
         y = int(height * ratio) - 15
+        if window_cfg.get("avoid_taskbar", True):
+            area = work_area()
+            if area:
+                left, top, right, bottom = area
+                badge_w = self.badge.winfo_reqwidth() or 44
+                badge_h = self.badge.winfo_reqheight() or 31
+                # Keep the badge off the taskbar: a left/right taskbar shifts x,
+                # a top/bottom taskbar shifts y.
+                x = max(x, left + 8)
+                x = min(x, max(0, right - badge_w))
+                y = max(top, min(y, bottom - badge_h))
         self.badge.geometry(f"+{x}+{y}")
         self.place_editors()
 
@@ -1315,6 +1810,11 @@ class App:
     def update_memory(self) -> None:
         value = memory_load()
         self.badge.set_value(value)
+        if self.tray is not None:
+            tip = f"内存浮窗 — 内存 {round(value)}%"
+            if tip != self._tray_tip:
+                self._tray_tip = tip
+                self.tray.set_tip(tip)
         if value >= self.thresholds()["cleanup"]:
             self.maybe_cleanup(value)
         delay = as_int(self.c.get("update_interval_ms"), 1000, 200)
@@ -1407,6 +1907,12 @@ class App:
             self.hourly.flush()
         except Exception:
             log_exception("flush on exit failed")
+        if self.tray is not None:
+            try:
+                self.tray.stop()
+            except Exception:
+                log_exception("tray stop failed")
+            self.tray = None
         if self.cleanup_dialog is not None:
             try:
                 self.cleanup_dialog.close()
